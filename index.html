@@ -72,7 +72,7 @@ td input[type=text]{width:100%}
 
 <header>
   <h1>Conferência semanal · Loja oficial FAB</h1>
-  <p>Mercado Livre — controle de produtos incluídos, excluídos e preços</p>
+  <p>Mercado Livre — contagem dos cartões dos PDFs e conferência de anúncios por MLB</p>
 </header>
 
 <main>
@@ -81,7 +81,7 @@ td input[type=text]{width:100%}
       <h2>Nova conferência</h2>
       <div class="row" style="margin-bottom:14px">
         <label>Data da conferência <input type="date" id="dataConf"></label>
-        <label>Total que a loja mostra <input type="number" id="totalLoja" min="0" placeholder="ex.: 245" style="width:110px"></label>
+        <label>Total mostrado na loja (opcional; extraído do PDF) <input type="number" id="totalLoja" min="0" placeholder="automático" style="width:110px"></label>
       </div>
       <div id="drop">
         Arraste aqui os PDFs das páginas da loja<br><small>(no navegador: Ctrl+P → Salvar como PDF)</small><br>
@@ -149,7 +149,7 @@ const REVISOES = 3;
 const SEM_NOME = "Nome não identificado";
 
 let confs = [], cur = null, baseId = "", tab = "todos", saveTimer = null;
-let diag = { links: 0, semId: [], dup: [] };
+let diag = { links: 0, semId: [], dup: [], porArquivo: [], linksRepetidos: 0, totaisPDF: [] };
 
 function aviso(t, erro) {
   const m = $("#msg"); m.textContent = t; m.classList.remove("hide");
@@ -166,7 +166,14 @@ $("#dataConf").valueAsDate = new Date();
 carregar().catch(e => aviso("Erro ao conectar ao Firebase: " + e.message, true));
 
 /* ---------- Nomes e códigos ---------- */
-const idDe = u => { const m = String(u).match(/(MLBU?)[-_]?(\d{6,})/i); return m ? m[1].toUpperCase() + m[2] : null; };
+const idDe = u => {
+  const v = String(u || "");
+  // O anúncio (wid=MLB...) prevalece sobre o catálogo (/up/MLBU...).
+  const w = v.match(/[?&#]wid=(MLB)[-_]?(\d{6,})/i);
+  if (w) return w[1].toUpperCase() + w[2];
+  const m = v.match(/(MLBU?)[-_]?(\d{6,})/i);
+  return m ? m[1].toUpperCase() + m[2] : null;
+};
 const ehCodigo = s => /^\s*MLBU?-?\d{6,}\s*$/i.test(String(s ?? ""));
 const nomeValido = s => { const t = String(s ?? "").replace(/\s+/g, " ").trim(); return t.length > 2 && !ehCodigo(t) ? t : ""; };
 const tituloDeUrl = u => {
@@ -206,38 +213,116 @@ const precoAVista = (cx, cy, tx) => {
   return m ? m[1] : "";
 };
 
-/* ---------- Leitura dos PDFs ---------- */
+/* ---------- Leitura dos PDFs: cada CARTÃO visível equivale a um item ---------- */
+/* Anotações diferentes podem apontar ao mesmo cartão (foto, título etc.).
+   Um cartão repetido em outro PDF continua sendo contado como outro cartão exibido.
+   O código MLB, sem sufixo, é utilizado na comparação semanal de anúncios. */
+const codigoBase = x => {
+  if (typeof x === "string") return x.replace(/#\d+$/, "");
+  return idDe(x?.k) || String(x?.i || "").replace(/#\d+$/, "");
+};
+const colDeX = x => x < 369 ? 0 : 1;
+const xNaColuna = (x, c) => c === 0 ? x >= 240 && x < 369 : x >= 369 && x < 500;
+const rotuloPreco = p => p ? "R$ " + p : "sem preço";
+
 async function lerPDF(file) {
-  const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise, out = [];
+  const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+  const tokens = [], links = [];
+  let totalImpresso = null;
   for (let n = 1; n <= pdf.numPages; n++) {
     const pg = await pdf.getPage(n);
     const [tc, an] = await Promise.all([pg.getTextContent(), pg.getAnnotations()]);
-    const tx = tc.items.filter(t => t.str.trim()).map(t => ({
-      s: t.str.trim(), x: t.transform[4], y: t.transform[5], h: t.height || Math.abs(t.transform[3]) || 0
-    }));
+    const viewport = pg.getViewport({ scale: 1 });
+    const H = viewport.height;
+    const inicio = (n - 1) * H;
+    if (n === 1) {
+      const cab = tc.items.map(t => t.str || "").join(" ");
+      const m = cab.match(/\b(\d[\d.]*)\s*resultados\b/i);
+      if (m) totalImpresso = Number(m[1].replace(/\./g, ""));
+    }
+    for (const t of tc.items) {
+      if (!t.str || !t.str.trim()) continue;
+      const h = t.height || Math.abs(t.transform[3]) || 0;
+      tokens.push({
+        s: t.str.trim(), x: t.transform[4],
+        y: inicio + H - t.transform[5] - h,
+        h
+      });
+    }
     for (const a of an) {
       if (a.subtype !== "Link" || !a.url) continue;
       diag.links++;
-      const id = idDe(a.url); if (!id) { diag.semId.push(a.url); continue; }
+      const id = idDe(a.url);
+      if (!id) { diag.semId.push(a.url); continue; }
       const [x1, y1, x2, y2] = a.rect;
-      const cx = (x1 + x2) / 2, cy = (y1 + y2) / 2;
-      const dentro = tx.filter(t => t.x >= x1 - 2 && t.x <= x2 + 2 && t.y >= y1 - 3 && t.y <= y2 + 3)
-        .filter(t => !ehCodigo(t.s) && !/R\$/.test(t.s)).map(t => t.s).join(" ");
-      const titulo = nomeValido(dentro) || tituloDeUrl(a.url) || nomeProximo(cx, cy, tx);
-      out.push(novoItem(id, titulo, a.url, precoAVista(cx, cy, tx)));
+      links.push({
+        id, url: a.url, x: (x1+x2)/2, y: inicio + H - y2,
+        w: Math.abs(x2-x1), h: Math.abs(y2-y1), col: colDeX((x1+x2)/2)
+      });
     }
   }
-  return out;
+
+  /* Um link sobre a imagem e um sobre o título não são dois produtos.
+     O título (retângulo baixo) é o melhor ponto de referência. */
+  const porCodigo = new Map();
+  for (const l of links) {
+    if (!porCodigo.has(l.id)) porCodigo.set(l.id, []);
+    porCodigo.get(l.id).push(l);
+  }
+  const ancoras = [];
+  for (const [id, grupo] of porCodigo) {
+    const tituloLinks = grupo.filter(l => l.h <= 45 && l.w < 180);
+    const candidatos = (tituloLinks.length ? tituloLinks : grupo).sort((a,b) => a.y-b.y);
+    const representantes = [];
+    for (const l of candidatos) {
+      // Evita links repetidos sobre o mesmo título; mantém cartões separados.
+      if (!representantes.some(r => r.col === l.col && Math.abs(r.y - l.y) < 65))
+        representantes.push(l);
+    }
+    for (const l of representantes) ancoras.push(l);
+    diag.linksRepetidos += grupo.length - representantes.length;
+  }
+  ancoras.sort((a,b) => a.y-b.y || a.col-b.col);
+  tokens.sort((a,b) => a.y-b.y || a.x-b.x);
+
+  const saida = [];
+  for (const a of ancoras) {
+    const seguinte = ancoras.find(b => b.col === a.col && b.y > a.y+65);
+    const limite = seguinte ? seguinte.y - 4 : Infinity;
+    // Captura também preço/continuação que passa para a próxima folha de impressão.
+    const partes = tokens.filter(t => xNaColuna(t.x, a.col) && t.y >= a.y-9 && t.y < limite);
+    const texto = partes.map(t => t.s).join(" ");
+    const precos = [...texto.matchAll(/R\$\s*([\d.]+(?:,\d{1,2})?)/gi)];
+    const preco = precos.find(m => !/\d+\s*x\s*$/i.test(texto.slice(Math.max(0, m.index-10), m.index)))?.[1] || "";
+
+    const nomeParts = [];
+    for (const t of partes) {
+      if (/^R\$/i.test(t.s) || /\bR\$\s*\d/.test(t.s)) break;
+      if (/^(FAB|Frete gr[aá]tis|Dispon[ií]vel|\d+\s*x\s*R\$|12x)$/i.test(t.s)) break;
+      nomeParts.push(t.s);
+    }
+    let nome = nomeValido(nomeParts.join(" "));
+    if (!nome || nome.length > 230 || /^(ordena|categorias|pre[cç]o)/i.test(nome))
+      nome = tituloDeUrl(a.url) || SEM_NOME;
+    saida.push(novoItem(a.id, nome, a.url, preco));
+  }
+  return { itens: saida, totalImpresso, nomeArquivo: file.name, linksAnuncios: links.length };
 }
 
-// Todas as ocorrências viram itens (repetidos aparecem). 1ª ocorrência = código; demais = código#2, #3…
+/* Organiza os registros mantendo cada cartão. Um código igual em dois PDFs
+   aparece nas duas linhas, sem ser confundido com um novo anúncio. */
 function unir(lista) {
   const nomes = new Map();
-  for (const it of lista) { if (!nomes.has(it.i)) nomes.set(it.i, []); nomes.get(it.i).push(nomeValido(it.t)); }
-  const nomeDe = new Map([...nomes].map(([k, v]) => [k, maisComum(v.filter(n => n && n !== SEM_NOME)) || SEM_NOME]));
+  for (const it of lista) {
+    if (!nomes.has(it.i)) nomes.set(it.i, []);
+    nomes.get(it.i).push(nomeValido(it.t));
+  }
+  const nomeDe = new Map([...nomes].map(([k, v]) =>
+    [k, maisComum(v.filter(n => n && n !== SEM_NOME)) || SEM_NOME]));
   const cont = new Map(), saida = [];
   for (const it of lista) {
-    const n = (cont.get(it.i) || 0) + 1; cont.set(it.i, n);
+    const n = (cont.get(it.i) || 0) + 1;
+    cont.set(it.i, n);
     if (n === 2) diag.dup.push(nomeDe.get(it.i));
     saida.push({ ...it, i: n === 1 ? it.i : it.i + "#" + n, t: nomeDe.get(it.i) });
   }
@@ -245,35 +330,47 @@ function unir(lista) {
 }
 
 async function lerTudo() {
-  diag = { links: 0, semId: [], dup: [] };
-  let itens = [];
-  for (const f of arquivos) itens = itens.concat(await lerPDF(f));
-  return { itens: unir(itens), diag, linksTotal: diag.links };
+  diag = { links: 0, semId: [], dup: [], porArquivo: [], linksRepetidos: 0, totaisPDF: [] };
+  const todos = [];
+  for (const f of arquivos) {
+    const l = await lerPDF(f);
+    todos.push(...l.itens);
+    diag.porArquivo.push({ nome: l.nomeArquivo, quantidade: l.itens.length, links: l.linksAnuncios });
+    if (Number.isFinite(l.totalImpresso)) diag.totaisPDF.push(l.totalImpresso);
+  }
+  return { itens: unir(todos), diag, linksTotal: diag.links };
 }
 
 function consenso(passagens) {
-  const ref = passagens.reduce((a, b) => b.itens.length > a.itens.length ? b : a).itens;
-  const mesmo = passagens.every(p => p.itens.length === ref.length);
+  const ref = passagens.reduce((a,b) => b.itens.length > a.itens.length ? b : a).itens;
+  const mesmo = passagens.every(p => p.itens.length === ref.length &&
+    p.itens.every((x, i) => x.i === ref[i].i));
   let divergencias = 0;
   const itens = ref.map((it, idx) => {
     if (!mesmo) return it;
-    const nomes = passagens.map(p => { const n = p.itens[idx].t; return n === SEM_NOME ? "" : nomeValido(n); });
+    const nomes = passagens.map(p => p.itens[idx].t === SEM_NOME ? "" : nomeValido(p.itens[idx].t));
     const precos = passagens.map(p => p.itens[idx].p);
     if (new Set(nomes).size > 1 || new Set(precos).size > 1) divergencias++;
     return { ...it, t: maisComum(nomes) || SEM_NOME, p: maisComum(precos) };
   });
-  return { itens, mesmo, divergencias, semNome: itens.filter(x => x.t === SEM_NOME).length, semPreco: itens.filter(x => !x.p).length };
+  return { itens, mesmo, divergencias, semNome: itens.filter(x=>x.t===SEM_NOME).length,
+           semPreco: itens.filter(x=>!x.p).length };
 }
 
 /* ---------- Upload ---------- */
 let arquivos = [];
+const anexarArquivos = novos => {
+  for (const f of novos) if (f.type === "application/pdf" || /\.pdf$/i.test(f.name)) {
+    if (!arquivos.some(a => a.name === f.name && a.size === f.size && a.lastModified === f.lastModified)) arquivos.push(f);
+  }
+};
 const mostraArqs = () => $("#arqLista").textContent = arquivos.length ? arquivos.map(f => f.name).join(", ") : "";
 $("#escolher").onclick = () => $("#arq").click();
-$("#arq").onchange = e => { arquivos = [...arquivos, ...e.target.files]; mostraArqs(); };
+$("#arq").onchange = e => { anexarArquivos([...e.target.files]); mostraArqs(); };
 const drop = $("#drop");
 drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
 drop.ondragleave = () => drop.classList.remove("over");
-drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); arquivos = [...arquivos, ...[...e.dataTransfer.files].filter(f => f.type === "application/pdf")]; mostraArqs(); };
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); anexarArquivos([...e.dataTransfer.files]); mostraArqs(); };
 
 $("#gerar").onclick = async () => {
   const btn = $("#gerar"), msg = $("#gerarMsg"); btn.disabled = true; msg.className = "mut";
@@ -289,13 +386,23 @@ $("#gerar").onclick = async () => {
     const rev = consenso(passagens), itens = rev.itens;
     if (!itens.length) throw new Error("Nenhum produto encontrado nos PDFs. Salve as páginas da loja com Ctrl+P → Salvar como PDF.");
     if (itens.length > 3500) throw new Error("Limite de 3.500 produtos por conferência.");
-    const totalLoja = parseInt($("#totalLoja").value, 10) || null;
+    const declarados = [...new Set(passagens[0].diag.totaisPDF)];
+    if (declarados.length > 1) throw new Error("Os PDFs informam totais diferentes (" + declarados.join(", ") + "). Confira se foram salvos no mesmo momento. Não foi salvo.");
+    const totalInformado = Number.parseInt($("#totalLoja").value, 10);
+    const totalPDF = declarados.length ? declarados[0] : null;
+    if (Number.isFinite(totalInformado) && totalPDF != null && totalInformado !== totalPDF)
+      throw new Error(`O total digitado (${totalInformado}) difere do total impresso nos PDFs (${totalPDF}). Não foi salvo.`);
+    const totalLoja = Number.isFinite(totalInformado) ? totalInformado : totalPDF;
+    if (totalLoja != null && itens.length !== totalLoja) {
+      mostraDiag(itens.length, rev, passagens[REVISOES - 1], totalLoja);
+      throw new Error(`Foram identificados ${itens.length} cartões, mas a loja informa ${totalLoja}. Confira os PDFs antes de salvar; nenhum registro foi alterado.`);
+    }
     const data = $("#dataConf").value || new Date().toISOString().slice(0, 10);
 
     const ant = confs.find(c => c.data <= data);
     if (ant) {
-      const mp = new Map(ant.itens.map(x => [x.i, x]));
-      for (const it of itens) { const o = mp.get(it.i); if (o) it.o = o.o || ""; }
+      const mp = new Map(ant.itens.filter(x => x.o).map(x => [codigoBase(x), x]));
+      for (const it of itens) { const o = mp.get(codigoBase(it)); if (o) it.o = o.o || ""; }
     }
     msg.textContent = "Salvando…";
     const ref = await db.collection("conferencias").add({ data, totalLoja, criadoEm: firebase.firestore.FieldValue.serverTimestamp(), itens });
@@ -335,21 +442,37 @@ function baseDe(rec) {
   if (baseId && baseId !== rec.id) { const b = confs.find(c => c.id === baseId); if (b) return b; }
   return confs[confs.indexOf(rec) + 1] || null;
 }
+function itensUnicos(lista) {
+  const m = new Map();
+  for (const x of lista || []) {
+    const id = codigoBase(x);
+    if (!id) continue;
+    const anterior = m.get(id);
+    if (!anterior || (!anterior.p && x.p) || (anterior.t === SEM_NOME && x.t !== SEM_NOME))
+      m.set(id, { ...x, i: id });
+  }
+  return [...m.values()];
+}
+
 function comparar() {
   const ant = baseDe(cur);
-  const idsAnt = new Set((ant?.itens || []).map(x => x.i)), idsCur = new Set(cur.itens.map(x => x.i));
-  const mapAnt = new Map((ant?.itens || []).map(x => [x.i, x]));
-  const alterados = ant ? cur.itens.filter(x => {
+  const antes = itensUnicos(ant?.itens || []), agora = itensUnicos(cur.itens);
+  const mapAnt = new Map(antes.map(x => [x.i, x]));
+  const idsAnt = new Set(mapAnt.keys()), idsCur = new Set(agora.map(x => x.i));
+  const alterados = ant ? agora.filter(x => {
     const o = mapAnt.get(x.i), a = num(o?.p), b = num(x.p);
     return o && a !== null && b !== null && a !== b;
   }) : [];
   return {
     ant, mapAnt, alterados,
-    novos: ant ? cur.itens.filter(x => !idsAnt.has(x.i)) : [],
-    mantidos: ant ? cur.itens.filter(x => idsAnt.has(x.i)) : cur.itens,
-    removidos: ant ? ant.itens.filter(x => !idsCur.has(x.i)) : []
+    novos: ant ? agora.filter(x => !idsAnt.has(x.i)) : [],
+    mantidos: ant ? agora.filter(x => idsAnt.has(x.i)) : agora,
+    removidos: ant ? antes.filter(x => !idsCur.has(x.i)) : [],
+    unicosAtual: agora.length,
+    unicosAnterior: antes.length
   };
 }
+
 const num = p => { if (!p) return null; const n = parseFloat(String(p).replace(/\./g, "").replace(",", ".")); return isNaN(n) ? null : n; };
 const brl = n => n.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
@@ -387,11 +510,12 @@ function desenhar() {
   else if (nN + nR + nP === 0) al = `<div class="alerta ok">Sem alterações em relação a ${lab}: nenhum item incluído ou excluído e nenhum preço alterado.</div>`;
   else al = `<div class="alerta warn"><b>ATENÇÃO – alterações em relação a ${lab}:</b>
     <span>${nN} item(ns) incluído(s)</span><span>${nR} item(ns) excluído(s)</span><span>${nP} preço(s) alterado(s)</span></div>`;
-  const diffLoja = cur.totalLoja ? cur.totalLoja - cur.itens.length : null;
-  const cardLoja = cur.totalLoja ? `<div style="border-top-color:${diffLoja ? "var(--no)" : "var(--ok)"}"><b>${cur.totalLoja}</b>na loja${diffLoja ? " (" + (diffLoja > 0 ? "faltam " : "sobram ") + Math.abs(diffLoja) + ")" : " (bate)"}</div>` : "";
+  const diffLoja = cur.totalLoja != null ? cur.totalLoja - cur.itens.length : null;
+  const cardLoja = cur.totalLoja != null ? `<div style="border-top-color:${diffLoja ? "var(--no)" : "var(--ok)"}"><b>${cur.totalLoja}</b>na loja${diffLoja ? " (" + (diffLoja > 0 ? "faltam " : "sobram ") + Math.abs(diffLoja) + ")" : " (bate)"}</div>` : "";
   $("#resumo").innerHTML = al + `
-    <div style="border-top-color:var(--gold)"><b>${cur.itens.length}</b>produtos em ${rotulo(cur)}</div>
+    <div style="border-top-color:var(--gold)"><b>${cur.itens.length}</b>cartões nos PDFs em ${rotulo(cur)}</div>
     ${cardLoja}
+    <div><b>${c.unicosAtual}</b>anúncios únicos (MLB)</div>
     <div><b>${c.ant ? c.ant.itens.length : "—"}</b>${c.ant ? "em " + lab : "sem versão para comparar"}</div>
     <div style="border-top-color:var(--novo)"><b style="color:var(--novo)">${c.ant ? nN : "—"}</b>incluídos</div>
     <div style="border-top-color:var(--no)"><b style="color:var(--no)">${c.ant ? nR : "—"}</b>excluídos</div>
@@ -410,9 +534,9 @@ function tabela(c) {
   const altIds = new Set(c.alterados.map(x => x.i)), novosIds = new Set(c.novos.map(x => x.i));
   const preco = x => {
     if (!x.p) return `<span class="mut">sem preço</span>`;
-    if (!altIds.has(x.i)) return "R$ " + esc(x.p);
-    const a = num(c.mapAnt.get(x.i).p), b = num(x.p), d = b - a, pc = a ? (d / a * 100) : 0;
-    return `<s class="mut">R$ ${esc(c.mapAnt.get(x.i).p)}</s><br><b style="color:${d > 0 ? "var(--no)" : "var(--ok)"}">R$ ${esc(x.p)}</b>
+    if (!altIds.has(codigoBase(x))) return "R$ " + esc(x.p);
+    const a = num(c.mapAnt.get(codigoBase(x.i)).p), b = num(x.p), d = b - a, pc = a ? (d / a * 100) : 0;
+    return `<s class="mut">R$ ${esc(c.mapAnt.get(codigoBase(x.i)).p)}</s><br><b style="color:${d > 0 ? "var(--no)" : "var(--ok)"}">R$ ${esc(x.p)}</b>
       <div class="mut" style="font-size:12px">${d > 0 ? "▲ +" : "▼ −"}R$ ${brl(Math.abs(d))} (${pc > 0 ? "+" : "−"}${Math.abs(pc).toFixed(1).replace(".", ",")}%)</div>`;
   };
   const q = $("#busca").value.toLowerCase();
@@ -420,7 +544,7 @@ function tabela(c) {
   $("#thead").innerHTML = `<tr><th>Produto</th><th>Preço</th><th>Observação</th></tr>`;
   $("#tbody").innerHTML = lista.length ? lista.map(x => rem
     ? `<tr><td><span class="tag rem">excluído</span> ${esc(x.t)}</td><td>${x.p ? "R$ " + esc(x.p) : ""}</td><td>${esc(x.o)}</td></tr>`
-    : `<tr><td>${novosIds.has(x.i) && c.ant ? '<span class="tag">incluído</span> ' : ""}${altIds.has(x.i) ? '<span class="tag pr">preço alterado</span> ' : ""}${x.i.includes("#") ? '<span class="tag rep">repetido</span> ' : ""}${x.k ? `<a href="${esc(x.k)}" target="_blank" rel="noopener">${esc(x.t)}</a>` : esc(x.t)}</td>
+    : `<tr><td>${novosIds.has(codigoBase(x)) && c.ant ? '<span class="tag">incluído</span> ' : ""}${altIds.has(codigoBase(x)) ? '<span class="tag pr">preço alterado</span> ' : ""}${x.i.includes("#") ? '<span class="tag rep">exibido em mais de um PDF</span> ' : ""}${x.k ? `<a href="${esc(x.k)}" target="_blank" rel="noopener">${esc(x.t)}</a>` : esc(x.t)}</td>
        <td>${preco(x)}</td>
        <td><input type="text" value="${esc(x.o)}" data-c="o" data-i="${esc(x.i)}" placeholder="Observação"></td></tr>`).join("")
     : `<tr><td colspan="3" class="mut">Nada para mostrar aqui.</td></tr>`;
@@ -440,9 +564,9 @@ async function salvar() {
 /* ---------- Exportar ---------- */
 $("#csv").onclick = () => {
   const c = comparar(), nv = new Set(c.novos.map(x => x.i)), alt = new Set(c.alterados.map(x => x.i));
-  const linhas = [["Situação", "Produto", "Preço", "Preço anterior", "Observação", "Link"]];
-  cur.itens.forEach(x => linhas.push([c.ant ? (nv.has(x.i) ? "INCLUÍDO" : alt.has(x.i) ? "PREÇO ALTERADO" : "MANTIDO") : "", x.t, x.p, alt.has(x.i) ? c.mapAnt.get(x.i).p : "", x.o, x.k]));
-  c.removidos.forEach(x => linhas.push(["EXCLUÍDO", x.t, "", x.p, x.o, x.k]));
+  const linhas = [["Situação", "Produto", "Preço", "Preço anterior", "Observação", "Código MLB", "Link"]];
+  cur.itens.forEach(x => linhas.push([c.ant ? (nv.has(codigoBase(x)) ? "INCLUÍDO" : alt.has(codigoBase(x)) ? "PREÇO ALTERADO" : "MANTIDO") : "", x.t, x.p, alt.has(codigoBase(x)) ? c.mapAnt.get(codigoBase(x.i)).p : "", x.o, codigoBase(x), x.k]));
+  c.removidos.forEach(x => linhas.push(["EXCLUÍDO", x.t, "", x.p, x.o, codigoBase(x), x.k]));
   const csv = "\ufeff" + linhas.map(l => l.map(v => `"${String(v ?? "").replace(/"/g, '""')}"`).join(";")).join("\n");
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
@@ -460,7 +584,7 @@ $("#pdf").onclick = () => {
     h += `<div>Comparada com ${rotulo(c.ant)} (${c.ant.itens.length} produtos): <b>${c.novos.length} incluído(s)</b>, <b>${c.removidos.length} excluído(s)</b>, <b>${c.alterados.length} preço(s) alterado(s)</b></div>`;
     h += `<h3>Itens incluídos (${c.novos.length})</h3>` + tb(["Produto", "Preço"], c.novos.map(x => [esc(x.t), pr(x)]));
     h += `<h3>Itens excluídos (${c.removidos.length})</h3>` + tb(["Produto", "Último preço"], c.removidos.map(x => [esc(x.t), pr(x)]));
-    h += `<h3>Preços alterados (${c.alterados.length})</h3>` + tb(["Produto", "Anterior", "Atual"], c.alterados.map(x => [esc(x.t), "R$ " + esc(c.mapAnt.get(x.i).p), pr(x)]));
+    h += `<h3>Preços alterados (${c.alterados.length})</h3>` + tb(["Produto", "Anterior", "Atual"], c.alterados.map(x => [esc(x.t), "R$ " + esc(c.mapAnt.get(codigoBase(x.i)).p), pr(x)]));
   }
   h += `<h3>Lista completa (${cur.itens.length})</h3>` + tb(["#", "Produto", "Preço", "Observação"], cur.itens.map((x, n) => [n + 1, esc(x.t), pr(x), esc(x.o)]));
   $("#rel").innerHTML = h;
@@ -471,19 +595,21 @@ $("#pdf").onclick = () => {
 function mostraDiag(total, rev, passagem, totalLoja) {
   const d = passagem.diag, cut = s => esc(s.length > 110 ? s.slice(0, 110) + "…" : s);
   const concord = rev.mesmo
-    ? (rev.divergencias ? `${rev.divergencias} produto(s) com leitura divergente, resolvido(s) pela maioria` : "todas as leituras concordaram")
-    : "a quantidade de produtos variou entre as leituras (verifique)";
-  const diff = totalLoja ? totalLoja - total : null;
-  const comparaLoja = totalLoja
-    ? (diff === 0 ? `<b style="color:var(--ok)">bate com a loja (${totalLoja})</b>`
-      : `<b style="color:var(--no)">${diff > 0 ? "faltam " + diff : "sobram " + (-diff)} em relação à loja (${totalLoja})</b>`)
-    : `<span class="mut">total da loja não informado</span>`;
+    ? (rev.divergencias ? `${rev.divergencias} leitura(s) divergente(s), resolvida(s) pela maioria` : "as leituras concordaram")
+    : "as leituras apresentaram itens diferentes (verifique)";
+  const diff = totalLoja != null ? totalLoja - total : null;
+  const comparaLoja = totalLoja != null
+    ? (diff === 0 ? `<b style="color:var(--ok)">bate com a loja (${totalLoja} cartões)</b>`
+      : `<b style="color:var(--no)">${diff > 0 ? "faltam " + diff : "sobram " + (-diff)} cartões em relação à loja (${totalLoja})</b>`)
+    : `<span class="mut">não foi possível identificar o total oficial (campo opcional)</span>`;
+  const porArquivo = d.porArquivo.map(p => `<li>${esc(p.nome)}: <b>${p.quantidade}</b> cartões</li>`).join("");
   $("#diag").innerHTML = `<details open style="margin-top:12px"><summary>Relatório da leitura</summary>
     <p class="mut" style="margin:6px 0">Revisões: ${REVISOES} leituras completas · ${concord}</p>
-    <p style="margin:6px 0"><b>${total} itens</b> · ${passagem.linksTotal} links lidos · ${comparaLoja}</p>
-    <p class="mut" style="margin:6px 0">sem nome: ${rev.semNome} · sem preço: ${rev.semPreco}</p>
-    ${d.dup.length ? `<p style="margin:6px 0"><b>Produtos repetidos nas páginas (todos listados, marcados como “repetido”):</b></p><ul>${d.dup.map(t => `<li>${cut(t)}</li>`).join("")}</ul>` : ""}
-    ${d.semId.length ? `<details><summary class="mut">${d.semId.length} links sem código de produto (menus, rodapé, filtros…)</summary><ul>${d.semId.slice(0, 300).map(u => `<li>${cut(u)}</li>`).join("")}</ul></details>` : ""}
+    <p style="margin:6px 0"><b>${total} cartões</b> · ${passagem.linksTotal} links lidos · ${comparaLoja}</p>
+    <p class="mut" style="margin:6px 0">links adicionais para o mesmo cartão: ${d.linksRepetidos} · sem nome: ${rev.semNome} · sem preço: ${rev.semPreco}</p>
+    <details><summary>Contagem por arquivo</summary><ul>${porArquivo}</ul></details>
+    ${d.dup.length ? `<p style="margin:6px 0"><b>Mesmo código MLB em cartões de PDFs diferentes (todos mantidos):</b></p><ul>${d.dup.map(t => `<li>${cut(t)}</li>`).join("")}</ul>` : ""}
+    ${d.semId.length ? `<details><summary class="mut">${d.semId.length} links sem código de anúncio (menus, filtros, rodapé)</summary><ul>${d.semId.slice(0, 150).map(u => `<li>${cut(u)}</li>`).join("")}</ul></details>` : ""}
   </details>`;
 }
 
