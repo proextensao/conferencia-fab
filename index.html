@@ -100,7 +100,7 @@ td input[type=text]{width:100%}
       <div class="row">
         <label>Conferência <select id="selConf"></select></label>
         <label>Comparar com <select id="selBase"></select></label>
-        <button class="sec" id="csv">Exportar Excel (CSV)</button>
+        <button class="sec" id="csv">Exportar Excel (.xlsx)</button>
         <button class="sec" id="pdf">Exportar PDF</button>
         <button class="sec" id="apagar">Apagar esta conferência</button>
         <button class="sec" id="zerarTudo">Apagar tudo</button>
@@ -129,6 +129,8 @@ td input[type=text]{width:100%}
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 <script>
 const FIREBASE_CONFIG = {
   apiKey: "AIzaSyD4rPblB8lGb_HWFYfUYkq8um85uAbM4vU",
@@ -565,12 +567,55 @@ async function salvar() {
 $("#csv").onclick = () => {
   const c = comparar(), nv = new Set(c.novos.map(x => x.i)), alt = new Set(c.alterados.map(x => x.i));
   const linhas = [["Situação", "Produto", "Preço", "Preço anterior", "Observação", "Código MLB", "Link"]];
-  cur.itens.forEach(x => linhas.push([c.ant ? (nv.has(codigoBase(x)) ? "INCLUÍDO" : alt.has(codigoBase(x)) ? "PREÇO ALTERADO" : "MANTIDO") : "", x.t, x.p, alt.has(codigoBase(x)) ? c.mapAnt.get(codigoBase(x.i)).p : "", x.o, codigoBase(x), x.k]));
-  c.removidos.forEach(x => linhas.push(["EXCLUÍDO", x.t, "", x.p, x.o, codigoBase(x), x.k]));
-  const csv = "\ufeff" + linhas.map(l => l.map(v => `"${String(v ?? "").replace(/"/g, '""')}"`).join(";")).join("\n");
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-  a.download = `conferencia-fab-${cur.data}.csv`; a.click();
+
+  cur.itens.forEach(x => linhas.push([
+    c.ant ? (nv.has(codigoBase(x)) ? "INCLUÍDO" : alt.has(codigoBase(x)) ? "PREÇO ALTERADO" : "MANTIDO") : "",
+    x.t,
+    num(x.p) ?? x.p,
+    alt.has(codigoBase(x)) ? (num(c.mapAnt.get(codigoBase(x.i)).p) ?? c.mapAnt.get(codigoBase(x.i)).p) : "",
+    x.o,
+    codigoBase(x),
+    x.k
+  ]));
+
+  c.removidos.forEach(x => linhas.push([
+    "EXCLUÍDO",
+    x.t,
+    "",
+    num(x.p) ?? x.p,
+    x.o,
+    codigoBase(x),
+    x.k
+  ]));
+
+  const ws = XLSX.utils.aoa_to_sheet(linhas);
+
+  // Formata as colunas de Preço (C) e Preço anterior (D) como moeda no Excel
+  const range = XLSX.utils.decode_range(ws["!ref"]);
+  for (let R = 1; R <= range.e.r; ++R) {
+    for (const C of [2, 3]) {
+      const cell = ws[XLSX.utils.encode_cell({ r: R, c: C })];
+      if (cell && typeof cell.v === "number") {
+        cell.t = "n";
+        cell.z = 'R$ #,##0.00';
+      }
+    }
+  }
+
+  // Ajusta a largura das colunas para não abrir tudo espremido
+  ws["!cols"] = [
+    { wch: 16 }, // Situação
+    { wch: 55 }, // Produto
+    { wch: 14 }, // Preço
+    { wch: 15 }, // Preço anterior
+    { wch: 35 }, // Observação
+    { wch: 16 }, // Código MLB
+    { wch: 45 }  // Link
+  ];
+
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "Conferência");
+  XLSX.writeFile(wb, `conferencia-fab-${cur.data}.xlsx`);
 };
 
 // PDF geral: resumo + incluídos + excluídos + preços alterados + lista completa (sem links)
