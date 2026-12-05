@@ -1,0 +1,1 @@
+Proposta isolada; NÃO publicar antes de configurar e homologar as regras atuais do Firestore, a conta técnica exclusiva e o documento controle/pcg (active boolean, version int). Sem documento confirmado a interface fica bloqueada. A tela não substitui regras do banco. Validar comportamento de login, rotas, funções e layout no navegador antes de integrar main.
